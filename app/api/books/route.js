@@ -1,12 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { listNeon, mutateNeon, openNeon } from './neon';
 
 export const runtime = 'nodejs';
 
 let database;
 
 function openDatabase() {
+  if (process.env.NETLIFY === 'true') throw new Error('DATABASE_URL is required on Netlify');
   if (database) return database;
   const directory = join(process.cwd(), 'data');
   mkdirSync(directory, { recursive: true });
@@ -53,30 +55,44 @@ function invalidRequest() {
   return Response.json({ error: '올바르지 않은 요청이야.' }, { status: 400 });
 }
 
-export function GET(request) {
+export async function GET(request) {
   const email = new URL(request.url).searchParams.get('email');
   if (!validEmail(email)) return invalidRequest();
-  return Response.json({ books: list(openDatabase(), email) }, { headers: { 'Cache-Control': 'no-store' } });
+  const books = process.env.DATABASE_URL
+    ? await listNeon(await openNeon(), email)
+    : list(openDatabase(), email);
+  return Response.json({ books }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 export async function POST(request) {
   // Only accept JSON from the local app. Cross-origin form submissions must fail.
   if (!request.headers.get('content-type')?.startsWith('application/json')) return invalidRequest();
   const origin = request.headers.get('origin');
-  if (origin && origin !== 'http://' + request.headers.get('host')) return invalidRequest();
+  const host = request.headers.get('host');
+  const protocol = request.headers.get('x-forwarded-proto') || new URL(request.url).protocol.slice(0, -1);
+  if (origin && origin !== protocol + '://' + host) return invalidRequest();
   const body = await request.json().catch(() => null);
   if (!body || !validEmail(body.email)) return invalidRequest();
   const { action, email, book, id, books } = body;
+  const validMutation = (action === 'save' && validBook(book))
+    || (action === 'delete' && typeof id === 'string')
+    || (action === 'import' && Array.isArray(books) && books.every(validBook));
+  if (!validMutation) return invalidRequest();
+  if (process.env.DATABASE_URL) {
+    const sql = await openNeon();
+    await mutateNeon(sql, email, body);
+    return Response.json({ books: await listNeon(sql, email) });
+  }
   const db = openDatabase();
 
-  if (action === 'save' && validBook(book)) {
+  if (action === 'save') {
     db.prepare(`
       INSERT INTO books (email, id, record, created_at) VALUES (?, ?, ?, ?)
       ON CONFLICT (email, id) DO UPDATE SET record = excluded.record
     `).run(email, book.id, JSON.stringify(book), Date.now());
-  } else if (action === 'delete' && typeof id === 'string') {
+  } else if (action === 'delete') {
     db.prepare('DELETE FROM books WHERE email = ? AND id = ?').run(email, id);
-  } else if (action === 'import' && Array.isArray(books) && books.every(validBook)) {
+  } else {
     db.exec('BEGIN IMMEDIATE');
     try {
       const mark = db.prepare('INSERT OR IGNORE INTO imported_books VALUES (?, ?)');
@@ -92,8 +108,6 @@ export async function POST(request) {
       db.exec('ROLLBACK');
       throw error;
     }
-  } else {
-    return invalidRequest();
   }
 
   return Response.json({ books: list(db, email) });
